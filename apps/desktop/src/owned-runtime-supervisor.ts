@@ -4,6 +4,7 @@ import { join } from "node:path";
 import {
   createNodeVerifiedProcessOps,
   stopVerifiedProcess,
+  verifyProcessIdentity,
   type VerifiedProcessOps,
 } from "@bb/config/verified-process-stop";
 import { z } from "zod";
@@ -25,7 +26,7 @@ type ReapStaleOwnedRuntimeResult =
   | ReapedStaleOwnedRuntimeResult
   | SkippedStaleOwnedRuntimeResult;
 
-interface OwnedRuntimePidFile {
+export interface OwnedRuntimePidFile {
   bridgePath: string;
   pid: number;
   serverUrl: string;
@@ -181,4 +182,39 @@ export async function reapStaleOwnedRuntime(
     kind: "reaped",
     pid: pidFile.pid,
   };
+}
+
+interface InspectOwnedRuntimeArgs {
+  processOps?: VerifiedProcessOps;
+  userDataPath: string;
+}
+
+export type OwnedRuntimeInspection =
+  | { kind: "no-pid-file" }
+  | { kind: "not-running"; pidFile: OwnedRuntimePidFile }
+  | { kind: "running"; pidFile: OwnedRuntimePidFile }
+  | { kind: "unverified"; pidFile: OwnedRuntimePidFile };
+
+export async function inspectOwnedRuntime(
+  args: InspectOwnedRuntimeArgs,
+): Promise<OwnedRuntimeInspection> {
+  const processOps = args.processOps ?? createNodeVerifiedProcessOps();
+  const pidFile = await readOwnedRuntimePidFile({
+    userDataPath: args.userDataPath,
+  });
+  if (pidFile === null) {
+    return { kind: "no-pid-file" };
+  }
+  if (!processOps.isRunning(pidFile.pid)) {
+    return { kind: "not-running", pidFile };
+  }
+  const mismatch = await verifyProcessIdentity({
+    pid: pidFile.pid,
+    processOps,
+    startedAt: pidFile.startedAt,
+    verifyTokens: [pidFile.bridgePath],
+  });
+  return mismatch === null
+    ? { kind: "running", pidFile }
+    : { kind: "unverified", pidFile };
 }

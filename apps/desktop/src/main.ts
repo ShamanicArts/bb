@@ -36,6 +36,7 @@ import {
   APP_SURFACE_ENV_NAME,
 } from "@bb/config/app-surface";
 import { findMachineServiceFile } from "@bb/config/machine-service";
+import { isProcessRunning } from "@bb/config/verified-process-stop";
 import {
   DEFAULT_CONNECT_BASE_URL,
   deriveConnectBaseUrl,
@@ -111,6 +112,7 @@ import {
 } from "./desktop-menu-shortcuts.js";
 import {
   clearOwnedRuntimePidFile,
+  inspectOwnedRuntime,
   reapStaleOwnedRuntime,
   writeOwnedRuntimePidFile,
 } from "./owned-runtime-supervisor.js";
@@ -335,6 +337,13 @@ const OWNED_RUNTIME_KILL_TIMEOUT_MS = 1_000;
 const FOREIGN_RUNTIME_STOP_TIMEOUT_MS = 15_000;
 const FOREIGN_RUNTIME_KILL_TIMEOUT_MS = 3_000;
 const WINDOWS_INSTALLER_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+const ADOPT_PROBE_TIMEOUT_MS = 5_000;
+const ADOPT_PROBE_ATTEMPTS = 3;
+const ADOPT_PROBE_RETRY_DELAY_MS = 1_000;
+const ADOPTED_RUNTIME_WATCH_INTERVAL_MS = 2_000;
+const APP_RENDERER_RECOVERY_DELAY_MS = 1_000;
+const APP_RENDERER_RECOVERY_WINDOW_MS = 60_000;
+const APP_RENDERER_RECOVERY_MAX_ATTEMPTS = 3;
 const REMOTE_SYSTEM_CONFIG_POLL_INTERVAL_MS = 5 * 60 * 1000;
 const CONNECT_ACCOUNT_API_HANDLE = "connect";
 
@@ -466,6 +475,13 @@ let startupActionPending = false;
 let connectSignInWindow: BrowserWindow | null = null;
 let appImageRelaunchPath: string | null = null;
 let quitting = false;
+interface AdoptedOwnedRuntime {
+  pid: number;
+  serverUrl: string;
+  userDataPath: string;
+}
+let adoptedOwnedRuntime: AdoptedOwnedRuntime | null = null;
+let adoptedRuntimeWatchTimer: NodeJS.Timeout | null = null;
 let serverTargetStore: ServerTargetStore | null = null;
 let connectServerSync: ConnectServerSync | null = null;
 let connectCredentialCache: ConnectCredentialCache | null = null;
@@ -606,6 +622,44 @@ function sendToApplicationRenderer(
   if (!browserWindow.webContents.isDestroyed()) {
     browserWindow.webContents.send(channel, payload);
   }
+}
+
+function registerApplicationRendererCrashRecovery(
+  webContents: WebContents,
+): void {
+  const recentCrashes: number[] = [];
+  webContents.on("render-process-gone", (_event, details) => {
+    if (quitting || details.reason === "clean-exit") {
+      return;
+    }
+    const now = Date.now();
+    while (
+      recentCrashes.length > 0 &&
+      now - (recentCrashes[0] ?? now) > APP_RENDERER_RECOVERY_WINDOW_MS
+    ) {
+      recentCrashes.shift();
+    }
+    recentCrashes.push(now);
+    if (recentCrashes.length > APP_RENDERER_RECOVERY_MAX_ATTEMPTS) {
+      desktopLogger.error(
+        `[desktop] application window renderer died again (${details.reason}, exit code ${String(details.exitCode)}); not reloading it automatically. The bb server keeps running; reload the window to reconnect.`,
+      );
+      return;
+    }
+    desktopLogger.warn(
+      `[desktop] application window renderer died (${details.reason}, exit code ${String(details.exitCode)}); reloading it. The bb server keeps running.`,
+    );
+    setTimeout(() => {
+      if (quitting || webContents.isDestroyed()) {
+        return;
+      }
+      const browserWindow = resolveApplicationWindow(webContents);
+      if (browserWindow !== null) {
+        desktopBrowserViewManager?.prepareWindowReload(browserWindow);
+      }
+      webContents.reload();
+    }, APP_RENDERER_RECOVERY_DELAY_MS);
+  });
 }
 
 function registerApplicationRendererReloadShortcut(
@@ -1193,6 +1247,9 @@ function registerApplicationWindow(browserWindow: DesktopBrowserWindow): void {
     nativeWindow.on("leave-full-screen", layoutFindView);
   }
   registerApplicationRendererReloadShortcut(
+    (browserWindow as BrowserWindow).webContents,
+  );
+  registerApplicationRendererCrashRecovery(
     (browserWindow as BrowserWindow).webContents,
   );
   registerDesktopContextMenu({ webContents: browserWindow.webContents });
@@ -2469,6 +2526,7 @@ async function stopOwnedRuntime(): Promise<void> {
   const runtime = currentRuntime;
   if (runtime === null || runtime.ownership !== "spawned") {
     setCurrentRuntime(null);
+    await stopAdoptedOwnedRuntime();
     return;
   }
 
@@ -2818,6 +2876,126 @@ function registerDesktopBrowserWindowLifecycle({
   });
 }
 
+interface FindAdoptableOwnedRuntimeArgs {
+  bridgePath: string;
+  dataDir: string;
+  serverUrl: string;
+  userDataPath: string;
+}
+
+function sameServerHost(left: string, right: string): boolean {
+  try {
+    return new URL(left).host === new URL(right).host;
+  } catch {
+    return false;
+  }
+}
+
+async function findAdoptableOwnedRuntime(
+  args: FindAdoptableOwnedRuntimeArgs,
+): Promise<AdoptedOwnedRuntime | null> {
+  if (process.env.BB_DESKTOP_ADOPT_OWNED_RUNTIME === "0") {
+    return null;
+  }
+  const inspection = await inspectOwnedRuntime({
+    userDataPath: args.userDataPath,
+  });
+  if (inspection.kind !== "running") {
+    return null;
+  }
+  const { pidFile } = inspection;
+  if (
+    pidFile.bridgePath !== args.bridgePath ||
+    !sameServerHost(pidFile.serverUrl, args.serverUrl)
+  ) {
+    desktopLogger.info(
+      `[desktop] not re-attaching to bb-app process ${String(pidFile.pid)}: it was started by a different build or for a different server URL`,
+    );
+    return null;
+  }
+  for (let attempt = 1; attempt <= ADOPT_PROBE_ATTEMPTS; attempt += 1) {
+    const probe = await probeBbServer({
+      serverUrl: args.serverUrl,
+      timeoutMs: ADOPT_PROBE_TIMEOUT_MS,
+    });
+    if (probe.kind === "compatible") {
+      if (
+        probe.dataDir !== null &&
+        resolve(probe.dataDir) !== resolve(args.dataDir)
+      ) {
+        desktopLogger.info(
+          `[desktop] not re-attaching to bb-app process ${String(pidFile.pid)}: it serves data dir ${probe.dataDir}, not ${args.dataDir}`,
+        );
+        return null;
+      }
+      return {
+        pid: pidFile.pid,
+        serverUrl: args.serverUrl,
+        userDataPath: args.userDataPath,
+      };
+    }
+    if (probe.kind === "incompatible") {
+      return null;
+    }
+    if (attempt < ADOPT_PROBE_ATTEMPTS) {
+      await new Promise<void>((resolvePromise) => {
+        setTimeout(resolvePromise, ADOPT_PROBE_RETRY_DELAY_MS);
+      });
+    }
+  }
+  return null;
+}
+
+function stopAdoptedRuntimeWatcher(): void {
+  if (adoptedRuntimeWatchTimer !== null) {
+    clearInterval(adoptedRuntimeWatchTimer);
+    adoptedRuntimeWatchTimer = null;
+  }
+}
+
+function watchAdoptedOwnedRuntime(
+  adopted: AdoptedOwnedRuntime,
+  runtime: DesktopRuntime,
+): void {
+  stopAdoptedRuntimeWatcher();
+  const timer = setInterval(() => {
+    if (isProcessRunning(adopted.pid)) {
+      return;
+    }
+    stopAdoptedRuntimeWatcher();
+    if (adoptedOwnedRuntime === adopted) {
+      adoptedOwnedRuntime = null;
+    }
+    void clearOwnedRuntimePidFile({ userDataPath: adopted.userDataPath });
+    if (quitting || currentRuntime !== runtime) {
+      return;
+    }
+    setCurrentRuntime(null);
+    void loadStartupError({
+      details: `The bb-app process this window re-attached to after a restart (pid ${String(adopted.pid)}) stopped.`,
+      logs: "",
+      actions: [],
+      title: "bb stopped",
+    });
+  }, ADOPTED_RUNTIME_WATCH_INTERVAL_MS);
+  timer.unref();
+  adoptedRuntimeWatchTimer = timer;
+}
+
+async function stopAdoptedOwnedRuntime(): Promise<void> {
+  const adopted = adoptedOwnedRuntime;
+  if (adopted === null) {
+    return;
+  }
+  adoptedOwnedRuntime = null;
+  stopAdoptedRuntimeWatcher();
+  await reapStaleOwnedRuntime({
+    signal: "SIGTERM",
+    timeoutMs: OWNED_RUNTIME_STOP_TIMEOUT_MS,
+    userDataPath: adopted.userDataPath,
+  });
+}
+
 async function spawnOwnedRuntime(
   args: StartOwnedRuntimeArgs,
 ): Promise<OwnedRuntime> {
@@ -3122,6 +3300,35 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
     timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
   });
 
+  const adopted = adoptedOwnedRuntime;
+  if (adopted !== null && existingProbe.kind !== "compatible") {
+    await stopAdoptedOwnedRuntime();
+  }
+
+  const reattach = adoptedOwnedRuntime;
+  if (existingProbe.kind === "compatible" && reattach !== null) {
+    const adoptedRuntime: DesktopRuntime = {
+      bbProcess: null,
+      ownership: "attached",
+      serverUrl: existingProbe.serverUrl,
+      userDataPath: args.userDataPath,
+    };
+    desktopLogger.info(
+      `[desktop] re-attached to the running bb-app process ${String(reattach.pid)} left by a previous desktop instance`,
+    );
+    setCurrentRuntime(adoptedRuntime);
+    watchAdoptedOwnedRuntime(reattach, adoptedRuntime);
+    await loadBbApp(
+      resolveDesktopWindowUrl({
+        env: process.env,
+        serverUrl: existingProbe.serverUrl,
+      }),
+    );
+    startSystemConfigSync(existingProbe.serverUrl);
+    refreshApplicationMenu();
+    return;
+  }
+
   if (existingProbe.kind === "compatible") {
     const decision = await decideOnExistingServer(existingProbe);
     if (decision === "quit") {
@@ -3376,6 +3583,7 @@ async function runDesktopApp(): Promise<void> {
   if (process.platform === "darwin" && app.dock !== undefined && devIcon) {
     app.dock.setIcon(iconPath);
   }
+
   serverTargetStore = createServerTargetStore({
     storagePath: join(userDataPath, SERVER_TARGET_FILE_NAME),
   });
@@ -3652,11 +3860,20 @@ async function runDesktopApp(): Promise<void> {
   }
   if (quitting) return;
 
-  await reapStaleOwnedRuntime({
-    signal: "SIGTERM",
-    timeoutMs: 5_000,
+  adoptedOwnedRuntime = await findAdoptableOwnedRuntime({
+    bridgePath,
+    dataDir,
+    serverUrl,
     userDataPath,
   });
+  if (quitting) return;
+  if (adoptedOwnedRuntime === null) {
+    await reapStaleOwnedRuntime({
+      signal: "SIGTERM",
+      timeoutMs: 5_000,
+      userDataPath,
+    });
+  }
   if (quitting) return;
 
   connectServerSync = createConnectServerSync({

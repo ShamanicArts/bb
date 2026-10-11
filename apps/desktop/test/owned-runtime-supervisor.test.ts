@@ -29,6 +29,7 @@ import type {
   WaitForProcessExitArgs,
 } from "@bb/config/verified-process-stop";
 import {
+  inspectOwnedRuntime,
   readOwnedRuntimePidFile,
   reapStaleOwnedRuntime,
   writeOwnedRuntimePidFile,
@@ -218,5 +219,82 @@ describe("owned runtime supervisor", () => {
     await expect(
       readOwnedRuntimePidFile({ userDataPath: tempDir.path }),
     ).resolves.toBeNull();
+  });
+  it("reports a live owned bridge without signalling it", async () => {
+    const tempDir = await createTempDir();
+    const bridgePath =
+      "/opt/bb/resources/app.asar.unpacked/dist/bb-app-bridge.mjs";
+    const fakeProcessOps = createFakeProcessOps({
+      command: `/opt/bb/bb ${bridgePath}`,
+      running: true,
+    });
+    await writeOwnedRuntimePidFile({
+      bridgePath,
+      pid: 12345,
+      serverUrl: "http://127.0.0.1:38886",
+      userDataPath: tempDir.path,
+    });
+
+    const inspection = await inspectOwnedRuntime({
+      processOps: fakeProcessOps.ops,
+      userDataPath: tempDir.path,
+    });
+
+    expect(inspection).toMatchObject({
+      kind: "running",
+      pidFile: { bridgePath, pid: 12345 },
+    });
+    expect(fakeProcessOps.killedSignals).toEqual([]);
+    await expect(
+      readOwnedRuntimePidFile({ userDataPath: tempDir.path }),
+    ).resolves.not.toBeNull();
+  });
+
+  it("does not treat a reused PID as the owned bridge", async () => {
+    const tempDir = await createTempDir();
+    const fakeProcessOps = createFakeProcessOps({
+      command: "/usr/bin/vim",
+      running: true,
+    });
+    await writeOwnedRuntimePidFile({
+      bridgePath: "/opt/bb/bb-app-bridge.mjs",
+      pid: 12345,
+      serverUrl: "http://127.0.0.1:38886",
+      userDataPath: tempDir.path,
+    });
+
+    await expect(
+      inspectOwnedRuntime({
+        processOps: fakeProcessOps.ops,
+        userDataPath: tempDir.path,
+      }),
+    ).resolves.toMatchObject({ kind: "unverified" });
+  });
+
+  it("reports a dead or missing owned bridge", async () => {
+    const tempDir = await createTempDir();
+    const fakeProcessOps = createFakeProcessOps({
+      command: null,
+      running: false,
+    });
+    await expect(
+      inspectOwnedRuntime({
+        processOps: fakeProcessOps.ops,
+        userDataPath: tempDir.path,
+      }),
+    ).resolves.toEqual({ kind: "no-pid-file" });
+
+    await writeOwnedRuntimePidFile({
+      bridgePath: "/opt/bb/bb-app-bridge.mjs",
+      pid: 12345,
+      serverUrl: "http://127.0.0.1:38886",
+      userDataPath: tempDir.path,
+    });
+    await expect(
+      inspectOwnedRuntime({
+        processOps: fakeProcessOps.ops,
+        userDataPath: tempDir.path,
+      }),
+    ).resolves.toMatchObject({ kind: "not-running" });
   });
 });
