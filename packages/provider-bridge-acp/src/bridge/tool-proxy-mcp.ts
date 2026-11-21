@@ -6,6 +6,8 @@ import {
   PROVIDER_TOOL_CALL_CANCELLED_METHOD,
   readBoundedLines,
 } from "@bb/provider-bridge-protocol/bridge-kit";
+import { randomBytes } from "node:crypto";
+import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import {
   existsSync,
@@ -42,6 +44,13 @@ export interface AcpMcpServerConfig {
   command: string;
   args: string[];
   env: { name: string; value: string }[];
+}
+
+export interface AcpHttpMcpServerConfig {
+  type: "http";
+  name: string;
+  url: string;
+  headers: { name: string; value: string }[];
 }
 
 interface BuildAcpMcpServerConfigArgs {
@@ -200,14 +209,6 @@ function writeJson(message: unknown): void {
   process.stdout.write(`${JSON.stringify(message)}\n`);
 }
 
-function writeResult(id: string | number, result: unknown): void {
-  writeJson({ jsonrpc: "2.0", id, result });
-}
-
-function writeError(id: string | number, code: number, message: string): void {
-  writeJson({ jsonrpc: "2.0", id, error: { code, message } });
-}
-
 function mcpToolCallId(toolName: string): string {
   nextMcpToolCallId += 1;
   return `acp-mcp-${toolName}-${Date.now()}-${nextMcpToolCallId}`;
@@ -274,11 +275,12 @@ function readProgressToken(params: unknown): string | number | null {
 function startProgressHeartbeat(args: {
   intervalMs?: number;
   progressToken: string | number;
+  write: (message: unknown) => void;
 }): () => void {
   let progress = 0;
   const timer = setInterval(() => {
     progress += 1;
-    writeJson({
+    args.write({
       jsonrpc: "2.0",
       method: "notifications/progress",
       params: { progressToken: args.progressToken, progress },
@@ -291,7 +293,13 @@ async function handleRequest(
   env: McpServerEnvironment,
   message: JsonRpcMessage,
   pending: Map<string | number, AbortController>,
+  write: (message: unknown) => void,
+  disconnectSignal?: AbortSignal,
 ): Promise<void> {
+  const writeResult = (id: string | number, result: unknown): void =>
+    write({ jsonrpc: "2.0", id, result });
+  const writeError = (id: string | number, code: number, error: string): void =>
+    write({ jsonrpc: "2.0", id, error: { code, message: error } });
   if (message.method === PROVIDER_TOOL_CALL_CANCELLED_METHOD) {
     const cancellation = providerToolCallCancellationSchema.safeParse(
       message.params,
@@ -385,15 +393,21 @@ async function handleRequest(
       }
       const controller = new AbortController();
       pending.set(message.id, controller);
-      const progressToken = readProgressToken(message.params);
+      const signal = disconnectSignal
+        ? AbortSignal.any([controller.signal, disconnectSignal])
+        : controller.signal;
+      const progressToken = disconnectSignal
+        ? null
+        : readProgressToken(message.params);
       const stopHeartbeat =
         progressToken === null
           ? () => {}
           : startProgressHeartbeat({
               intervalMs: env.progressIntervalMs,
               progressToken,
+              write,
             });
-      controller.signal.addEventListener("abort", stopHeartbeat, {
+      signal.addEventListener("abort", stopHeartbeat, {
         once: true,
       });
       try {
@@ -405,9 +419,9 @@ async function handleRequest(
             callId: mcpToolCallId(tool.name),
             tool: tool.name,
           },
-          controller.signal,
+          signal,
         );
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         if (!result.ok) {
           writeResult(message.id, {
             content: [{ type: "text", text: result.error }],
@@ -420,7 +434,7 @@ async function handleRequest(
           ...(result.isError ? { isError: true } : {}),
         });
       } catch (error) {
-        if (controller.signal.aborted) return;
+        if (signal.aborted) return;
         writeResult(message.id, {
           content: [
             {
@@ -432,7 +446,7 @@ async function handleRequest(
         });
       } finally {
         stopHeartbeat();
-        controller.signal.removeEventListener("abort", stopHeartbeat);
+        signal.removeEventListener("abort", stopHeartbeat);
         pending.delete(message.id);
       }
       return;
@@ -463,7 +477,7 @@ export function runAcpDynamicToolMcpServer(): void {
       } catch {
         return;
       }
-      void handleRequest(env, message, pending);
+      void handleRequest(env, message, pending, writeJson);
     },
     onOverflow(bytes) {
       process.stderr.write(
@@ -474,4 +488,98 @@ export function runAcpDynamicToolMcpServer(): void {
       for (const controller of pending.values()) controller.abort();
     },
   });
+}
+
+export async function openAcpHttpToolServer(
+  env: Omit<McpServerEnvironment, "progressIntervalMs" | "listing"> & {
+    deferTools?: boolean;
+  },
+): Promise<{ config: AcpHttpMcpServerConfig; close: () => void }> {
+  const listing = planBridgeToolListing(env.tools, env.deferTools ?? false);
+  const pending = new Map<string | number, AbortController>();
+  const authorization = `Bearer ${randomBytes(32).toString("hex")}`;
+  const maxRequestBytes = 2 * 1024 * 1024;
+  const server = createServer(async (request, response) => {
+    const address = server.address();
+    const authority =
+      typeof address === "object" && address !== null
+        ? `127.0.0.1:${address.port}`
+        : undefined;
+    if (request.url !== "/mcp") {
+      response.writeHead(404).end();
+      return;
+    }
+    if (
+      request.headers.host !== authority ||
+      (request.headers.origin !== undefined &&
+        request.headers.origin !== `http://${authority}`) ||
+      request.headers.authorization !== authorization
+    ) {
+      response.writeHead(403).end();
+      return;
+    }
+    if (request.method !== "POST") {
+      response.writeHead(405, { Allow: "POST" }).end();
+      return;
+    }
+
+    const controller = new AbortController();
+    response.once("close", () => controller.abort());
+    try {
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+        size += chunk.length;
+        if (size > maxRequestBytes) {
+          response.writeHead(413, { Connection: "close" }).end();
+          return;
+        }
+        chunks.push(chunk);
+      }
+      const message = jsonRpcMessageSchema.parse(
+        JSON.parse(Buffer.concat(chunks).toString("utf8")),
+      );
+      await handleRequest(
+        { ...env, listing, progressIntervalMs: undefined },
+        message,
+        pending,
+        (result) =>
+          response
+            .writeHead(200, { "Content-Type": "application/json" })
+            .end(JSON.stringify(result)),
+        controller.signal,
+      );
+      if (!response.writableEnded) response.writeHead(202).end();
+    } catch {
+      if (!response.headersSent && !response.destroyed)
+        response.writeHead(400).end();
+    }
+  });
+  const port = await new Promise<number>((resolvePort, rejectPort) => {
+    server.once("error", rejectPort);
+    server.listen(0, "127.0.0.1", () => {
+      server.removeListener("error", rejectPort);
+      const address = server.address();
+      if (typeof address === "object" && address !== null) {
+        resolvePort(address.port);
+      } else {
+        server.close();
+        rejectPort(new Error("ACP HTTP MCP server has no loopback port"));
+      }
+    });
+  });
+  server.unref();
+  return {
+    config: {
+      type: "http",
+      name: ACP_BRIDGE_MCP_SERVER_NAME,
+      url: `http://127.0.0.1:${port}/mcp`,
+      headers: [{ name: "Authorization", value: authorization }],
+    },
+    close: () => {
+      for (const controller of pending.values()) controller.abort();
+      server.close();
+      server.closeAllConnections();
+    },
+  };
 }

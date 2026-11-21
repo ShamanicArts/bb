@@ -24,6 +24,13 @@ The same data is available through `bb settings usage --machine <id> --json`
 and `bb.sdk.system.usageLimits({ hostId, providerId: "acp-opencode" })`.
 Other OpenCode providers and pay-as-you-go spending are not included.
 
+With Antigravity CLI 1.5.10 or newer, BB keeps a turn open while finite
+background commands run and surfaces replies, approval requests, and choices
+when Antigravity wakes on its own. Dev servers and watchers can outlive the turn.
+Stop cancels the native session, and supported versions handle steering without
+cancelling work. The bridge uses Antigravity's native resume and system prompt
+support when advertised. When BB contributes tools, the agy CLI uses
+`--process-per-session` to connect to BB's authenticated loopback HTTP MCP server.
 The plugin has no bridge of its own. Every agent it registers runs on the
 published ACP kit, `@get-bb/plugin-sdk/provider-bridge/acp`, which its
 `bb.host` entry re-exports (`src/host.ts`). That is the whole

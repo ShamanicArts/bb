@@ -1468,6 +1468,7 @@ export function createAcpDeltaTranslator(
   }
 
   return {
+    closeTextStreams: () => [closeThoughtStream(), closeAssistantStream()],
     configureInjectedTools,
     getInjectedToolBinding,
     hasOpenToolCalls,

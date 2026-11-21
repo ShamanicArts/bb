@@ -75,6 +75,7 @@ export function acpProviderDeclaration(
     },
     capabilities: {
       ...ACP_BASE_CAPABILITIES,
+      supportsNativeUserQuestion: agent.dialect === "antigravity",
       fork: agent.fork ?? DEFAULT_FORK,
       permissionModes: [...ACP_BASE_CAPABILITIES.permissionModes],
       ...(agent.supportsManualCompaction === true

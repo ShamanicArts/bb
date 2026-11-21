@@ -10,6 +10,7 @@ import type {
   AvailableModel,
   ExtensionKind,
   JsonValue,
+  PendingInteractionPayload,
   PromptInput,
   ReasoningLevel,
   SessionOptionSelections,
@@ -56,6 +57,7 @@ import { promises as fs, readFileSync, statSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, isAbsolute, basename, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import {
@@ -194,10 +196,22 @@ import {
 } from "./model-catalog.js";
 import { bridgeProxyTools, planBridgeToolListing } from "./deferred-tools.js";
 import {
+  antigravityBackgroundInstructions,
+  antigravityQuestionPayload,
+  antigravitySessionMetadata,
+  antigravityVersionAtLeast,
+  createAntigravityWork,
+  hasRunningAntigravityCommands,
+  noteAntigravityWork,
+  type AntigravityWork,
+} from "./antigravity.js";
+import {
   ACP_BRIDGE_MCP_SERVER_NAME,
   buildAcpMcpServerConfig,
   dynamicToolBridgeRequestSchema,
+  openAcpHttpToolServer,
   runAcpDynamicToolMcpServer,
+  type AcpHttpMcpServerConfig,
   type AcpMcpServerConfig,
 } from "./tool-proxy-mcp.js";
 import {
@@ -216,6 +230,8 @@ interface PendingAcpPermission {
   options: AcpPermissionOption[];
   withdrawal: AbortController;
 }
+
+type AcpBridgeRequestId = string | number;
 
 interface AcpPendingTurnInput {
   clientRequestId: string;
@@ -253,7 +269,11 @@ interface AcpThreadSession {
   supportsLoadSession: boolean;
   policy: AcpSessionPolicy;
   pendingInstructions: string | undefined;
-  activePromptKind: "turn" | "compaction" | "agent" | null;
+  activePromptKind: "turn" | "continuation" | "compaction" | "agent" | null;
+  antigravityWork: AntigravityWork | undefined;
+  nativePromptSteering: boolean;
+  closeNativeSessionOnStop: boolean;
+  promptGeneration: number;
   compactionAgentMessage: string;
   compactionUpdateOutcome: AcpCompactionUpdateOutcome | undefined;
   openAgentCompactionIds: Set<string>;
@@ -280,6 +300,7 @@ interface AcpThreadSession {
   sessionGrants: Set<string>;
   pendingElicitations: Map<AcpAgentRequestResponder, AbortController>;
   pendingToolCalls: Set<AbortController>;
+  closeHttpMcp: (() => void) | undefined;
   deferStartEmit: AcpDeferredStartEmitter | undefined;
   awaitingFirstPrompt: boolean;
   turnOutputCount: number;
@@ -331,6 +352,8 @@ let runtimeRequestIdCounter = 0;
 let dynamicToolBridgePromise: Promise<AcpDynamicToolBridge> | null = null;
 
 const THREAD_STOP_CANCEL_TIMEOUT_MS = 4_000;
+const ANTIGRAVITY_REPLY_SETTLE_MS = 3_000;
+const ANTIGRAVITY_MISSING_USAGE_TIMEOUT_MS = 120_000;
 const SHUTDOWN_CANCEL_TIMEOUT_MS = 1_500;
 const AGENT_TURN_QUIET_MS = 5_000;
 const SESSION_BUSY_QUIET_MS = 2_000;
@@ -359,8 +382,6 @@ interface BridgeRuntimeRequest {
 const { send, sendResult, sendError } = createBridgeIo<
   BridgeNotification | BridgeRuntimeRequest
 >();
-
-type AcpBridgeRequestId = Parameters<typeof sendResult>[0];
 
 function sendNotification(
   method: string,
@@ -568,6 +589,11 @@ async function forwardDynamicToolCall(
 
   const controller = new AbortController();
   session.pendingToolCalls.add(controller);
+  if (session.antigravityWork && session.activePromptKind !== "compaction") {
+    openAntigravityContinuation(session);
+    session.antigravityWork.awaitingReply = true;
+    scheduleAntigravitySettlement(session);
+  }
   session.translator.noteInjectedToolCall(
     session.bbThreadId,
     args.tool,
@@ -594,6 +620,7 @@ async function forwardDynamicToolCall(
     };
   } finally {
     session.pendingToolCalls.delete(controller);
+    scheduleAntigravitySettlement(session);
   }
 }
 
@@ -685,11 +712,12 @@ async function ensureDynamicToolBridge(): Promise<AcpDynamicToolBridge> {
 }
 
 async function buildSessionMcpServers(args: {
+  session: AcpThreadSession;
   params: AcpSessionParams;
   env: NodeJS.ProcessEnv;
   capabilities: AcpAgentCapabilities;
   warn: (summary: string) => void;
-}): Promise<AcpSessionMcpServer[]> {
+}): Promise<(AcpSessionMcpServer | AcpHttpMcpServerConfig)[]> {
   const contributedServers = toContributedMcpServers({
     mcpServers: args.params.mcpServers ?? [],
     capabilities: args.capabilities.mcp,
@@ -723,7 +751,10 @@ async function buildSessionMcpServers(args: {
       `acp bridge: passing ${workspaceServers.length} workspace MCP servers for thread "${args.params.threadId}" (${workspaceServers.map((server) => server.name).join(", ")})\n`,
     );
   }
-  const bridgeServer = await buildDynamicToolMcpServer(args.params);
+  const bridgeServer = await buildDynamicToolMcpServer(
+    args.session,
+    args.capabilities.mcp.http,
+  );
   return [
     ...(bridgeServer === null ? [] : [bridgeServer]),
     ...contributedServers,
@@ -732,13 +763,27 @@ async function buildSessionMcpServers(args: {
 }
 
 async function buildDynamicToolMcpServer(
-  params: AcpSessionParams,
-): Promise<AcpMcpServerConfig | null> {
+  session: AcpThreadSession,
+  supportsHttp: boolean,
+): Promise<AcpMcpServerConfig | AcpHttpMcpServerConfig | null> {
+  const params = session.construction;
   const dynamicTools = params.dynamicTools ?? [];
   if (dynamicTools.length === 0) {
     return null;
   }
   const bridge = await ensureDynamicToolBridge();
+  if (session.dialect.id === "antigravity" && supportsHttp) {
+    const http = await openAcpHttpToolServer({
+      host: bridge.host,
+      port: bridge.port,
+      token: bridge.token,
+      threadId: params.threadId,
+      tools: [...dynamicTools],
+      deferTools: params.deferBridgeTools,
+    });
+    session.closeHttpMcp = http.close;
+    return http.config;
+  }
   const config = buildAcpMcpServerConfig({
     bridgeArgs: resolveBridgeProcessArgsForMcpServer("--mcp-stdio"),
     command: process.execPath,
@@ -2309,7 +2354,13 @@ function handlePermissionRequest(
     return;
   }
 
-  if (session.stopping || session.cancelRequested) {
+  if (
+    session.stopping ||
+    session.cancelRequested ||
+    (session.dialect.id === "antigravity" &&
+      (parsed.data.sessionId !== session.providerThreadId ||
+        session.providerThreadId === ""))
+  ) {
     responder.result({ outcome: { outcome: "cancelled" } });
     return;
   }
@@ -2318,7 +2369,26 @@ function handlePermissionRequest(
     return;
   }
 
+  const work = session.antigravityWork;
+  if (work) {
+    openAntigravityContinuation(session);
+    work.awaitingReply = true;
+    clearTimeout(work.settleTimer);
+  }
+
   const toolCall = parsed.data.toolCall;
+  const questionId = toolCall?.toolCallId;
+  if (
+    session.dialect.id === "antigravity" &&
+    questionId?.startsWith("interaction_")
+  ) {
+    handleAntigravityQuestion(session, questionId, toolCall?.title, {
+      responder,
+      options: parsed.data.options,
+      withdrawal: new AbortController(),
+    });
+    return;
+  }
   const bound =
     toolCall?.toolCallId !== undefined
       ? session.translator.notePermissionToolCall(session.bbThreadId, {
@@ -2346,10 +2416,13 @@ function handlePermissionRequest(
   };
 
   if (
-    session.policy.permissionMode === "full" ||
+    (session.policy.permissionMode === "full" &&
+      (session.dialect.id !== "antigravity" ||
+        pending.options.some((option) => option.kind === "allow_once"))) ||
     namesSessionBridgeTool(session, toolCall)
   ) {
     respondPermission(session, pending, "allow_once");
+    scheduleAntigravitySettlement(session);
     return;
   }
 
@@ -2391,11 +2464,73 @@ function handlePermissionRequest(
     acceptsWorkspaceEdit(session, payload)
   ) {
     respondPermission(session, pending, "allow_once");
+    scheduleAntigravitySettlement(session);
     return;
   }
   if (session.activePromptKind === null) {
     openAgentTurn(session);
   }
+  requestAcpInteraction(session, pending, payload, (result) => {
+    const resolution = pendingInteractionResolutionSchema.safeParse(result);
+    const response = resolution.success
+      ? resolveAcpPermissionDecision({
+          payload,
+          resolution: resolution.data,
+        })
+      : null;
+    if (response === null) {
+      answerWithoutUser(session, pending.responder, {
+        kind: "unreadable-resolution",
+      });
+      return;
+    }
+    if (response.decision === "allow_for_session" && grantKey !== null) {
+      session.sessionGrants.add(grantKey);
+    }
+    respondPermission(session, pending, response.decision);
+  });
+}
+
+function handleAntigravityQuestion(
+  session: AcpThreadSession,
+  id: string,
+  title: string | undefined,
+  pending: PendingAcpPermission,
+): void {
+  const payload = antigravityQuestionPayload(id, title, pending.options);
+  if (payload === undefined) {
+    pending.responder.result({ outcome: { outcome: "cancelled" } });
+    scheduleAntigravitySettlement(session);
+    return;
+  }
+  if (session.activePromptKind === null) {
+    openAgentTurn(session);
+  }
+  requestAcpInteraction(session, pending, payload, (result) => {
+    const parsed =
+      userQuestionPendingInteractionResolutionSchema.safeParse(result);
+    const answer = parsed.success ? parsed.data.answers[id] : undefined;
+    const selected = answer?.selected ?? [];
+    const option =
+      selected.length === 1
+        ? pending.options.find(
+            (candidate) => candidate.optionId === selected[0],
+          )
+        : undefined;
+    pending.responder.result({
+      outcome: option
+        ? { outcome: "selected", optionId: option.optionId }
+        : { outcome: "cancelled" },
+    });
+  });
+}
+
+function requestAcpInteraction(
+  session: AcpThreadSession,
+  pending: PendingAcpPermission,
+  payload: PendingInteractionPayload,
+  respond: (value: unknown) => void,
+): void {
   session.pendingPermissions.add(pending);
   releaseHeldSteerCancel(session);
   void sendRuntimeRequest(
@@ -2407,35 +2542,18 @@ function handlePermissionRequest(
       payload,
     },
     pending.withdrawal.signal,
-  )
-    .then((result) => {
-      if (!session.pendingPermissions.delete(pending)) {
-        return;
-      }
-      const resolution = pendingInteractionResolutionSchema.safeParse(result);
-      const response = resolution.success
-        ? resolveAcpPermissionDecision({
-            payload,
-            resolution: resolution.data,
-          })
-        : null;
-      if (response === null) {
-        answerWithoutUser(session, pending.responder, {
-          kind: "unreadable-resolution",
-        });
-        return;
-      }
-      if (response.decision === "allow_for_session" && grantKey !== null) {
-        session.sessionGrants.add(grantKey);
-      }
-      respondPermission(session, pending, response.decision);
-    })
-    .catch((error: unknown) => {
-      if (!session.pendingPermissions.delete(pending)) {
-        return;
-      }
+  ).then(
+    (result) => {
+      if (!session.pendingPermissions.delete(pending)) return;
+      respond(result);
+      scheduleAntigravitySettlement(session);
+    },
+    (error: unknown) => {
+      if (!session.pendingPermissions.delete(pending)) return;
       answerWithoutUser(session, pending.responder, runtimeErrorCause(error));
-    });
+      scheduleAntigravitySettlement(session);
+    },
+  );
 }
 
 function namesSessionBridgeTool(
@@ -2586,6 +2704,9 @@ function liveSessionForThread(
 }
 
 function removeSession(session: AcpThreadSession): void {
+  releaseAntigravityWait(session);
+  session.closeHttpMcp?.();
+  session.closeHttpMcp = undefined;
   for (const controller of session.pendingToolCalls) controller.abort();
   if (sessionsByBbThreadId.get(session.bbThreadId) === session) {
     sessionsByBbThreadId.delete(session.bbThreadId);
@@ -2731,7 +2852,15 @@ async function startAgentSession(
       summary: launch.warning,
     });
   }
-  const agentLabel = [params.agent.command, ...params.agent.args].join(" ");
+  if (
+    dialect.id === "antigravity" &&
+    params.dynamicTools?.length &&
+    launch.args[0] === "acp" &&
+    !launch.args.includes("--process-per-session")
+  ) {
+    launch.args = [...launch.args, "--process-per-session"];
+  }
+  const agentLabel = [params.agent.command, ...launch.args].join(" ");
   let session: AcpThreadSession;
   const childEnv = buildProviderCliEnv({
     ...params.envVars,
@@ -2796,8 +2925,17 @@ async function startAgentSession(
       permissionMode: params.permissionMode,
       workspaceWriteRoots: params.workspaceWriteRoots,
     },
-    pendingInstructions: params.instructions,
+    pendingInstructions:
+      dialect.id === "antigravity"
+        ? [params.instructions, antigravityBackgroundInstructions]
+            .filter(Boolean)
+            .join("\n\n")
+        : params.instructions,
     activePromptKind: null,
+    antigravityWork: undefined,
+    nativePromptSteering: false,
+    closeNativeSessionOnStop: false,
+    promptGeneration: 0,
     compactionAgentMessage: "",
     compactionUpdateOutcome: undefined,
     openAgentCompactionIds: new Set(),
@@ -2824,6 +2962,7 @@ async function startAgentSession(
     sessionGrants: new Set(),
     pendingElicitations: new Map(),
     pendingToolCalls: new Set(),
+    closeHttpMcp: undefined,
     deferStartEmit: emitStartNotification,
     awaitingFirstPrompt: true,
   };
@@ -2844,8 +2983,23 @@ async function startAgentSession(
       capabilities,
     });
     session.supportsImageInput = capabilities.prompt.image;
+    const isAntigravity = dialect.id === "antigravity";
+    const agentVersion = capabilities.agentInfo?.version;
     const supportsLoadSession = capabilities.session.load;
     const supportsFork = capabilities.session.fork;
+    session.closeNativeSessionOnStop =
+      isAntigravity && capabilities.session.close;
+    session.nativePromptSteering =
+      isAntigravity && antigravityVersionAtLeast(agentVersion, 0);
+    if (isAntigravity && antigravityVersionAtLeast(agentVersion, 10)) {
+      session.antigravityWork = createAntigravityWork();
+    }
+    const sessionMetadata = isAntigravity
+      ? antigravitySessionMetadata(
+          { _meta: capabilities.meta },
+          session.pendingInstructions,
+        )
+      : undefined;
     if (request.kind === "fork" && !supportsFork) {
       throw new Error(
         `ACP agent "${agentLabel}" does not advertise session/fork support.`,
@@ -2854,6 +3008,7 @@ async function startAgentSession(
     session.supportsLoadSession =
       supportsLoadSession || capabilities.session.resume;
     const mcpServers = await buildSessionMcpServers({
+      session,
       params,
       env: childEnv,
       capabilities,
@@ -2863,6 +3018,11 @@ async function startAgentSession(
           summary,
         }),
     });
+    if (session.stopping || connection.exited) {
+      session.closeHttpMcp?.();
+      session.closeHttpMcp = undefined;
+      throw new Error("ACP agent stopped while configuring its tools");
+    }
 
     let sessionId: string | undefined;
     let loadedConfigOptions: readonly AcpConfigOption[] | undefined;
@@ -2934,17 +3094,25 @@ async function startAgentSession(
       session.pendingLoadUsageUpdate = undefined;
       session.model.beginReplay();
       try {
-        const configState = await connection.request({
-          method: restoreMethod,
-          params: {
-            sessionId: resumeProviderThreadId,
-            cwd: params.cwd,
-            mcpServers,
-            ...additionalSessionDirectories(params, capabilities),
-          },
-          resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
-          timeoutMs: ACP_SESSION_SETUP_TIMEOUT_MS,
-        });
+        const restore = (method: "session/resume" | "session/load") =>
+          connection.request({
+            method,
+            params: {
+              sessionId: resumeProviderThreadId,
+              cwd: params.cwd,
+              mcpServers,
+              ...additionalSessionDirectories(params, capabilities),
+              ...sessionMetadata,
+            },
+            resultSchema: z.union([acpConfigStateResultSchema, z.null()]),
+            timeoutMs: ACP_SESSION_SETUP_TIMEOUT_MS,
+          });
+        const configState =
+          restoreMethod === "session/resume" && supportsLoadSession
+            ? await restore("session/resume").catch(() =>
+                restore("session/load"),
+              )
+            : await restore(restoreMethod);
         if (configState?.configOptions !== undefined) {
           loadedConfigOptions = configState.configOptions;
         }
@@ -2979,12 +3147,12 @@ async function startAgentSession(
           cwd: params.cwd,
           mcpServers,
           ...additionalSessionDirectories(params, capabilities),
-          ...systemPromptParams,
+          ...(systemPromptParams ?? sessionMetadata),
         },
         resultSchema: acpSessionNewResultSchema,
         timeoutMs: ACP_SESSION_SETUP_TIMEOUT_MS,
       });
-      if (systemPromptParams !== undefined) {
+      if (systemPromptParams !== undefined || sessionMetadata !== undefined) {
         session.pendingInstructions = undefined;
       }
       sessionId = newSession.sessionId;
@@ -3122,19 +3290,32 @@ async function stopSession(
     "ACP session stopped before the steer was sent",
   );
   cancelPendingPermissions(session);
+  releaseAntigravityWait(session);
 
   if (session.activePromptKind !== null && !session.connection.exited) {
     session.connection.notify("session/cancel", {
       sessionId: session.providerThreadId,
     });
-    if (session.turnSettled) {
-      await Promise.race([
-        session.turnSettled,
-        new Promise<void>((resolveTimeout) =>
-          setTimeout(resolveTimeout, cancelTimeoutMs),
-        ),
-      ]);
-    }
+  }
+  const stopped =
+    session.closeNativeSessionOnStop &&
+    session.providerThreadId &&
+    !session.connection.exited
+      ? session.connection
+          .request({
+            method: "session/close",
+            params: { sessionId: session.providerThreadId },
+            resultSchema: z.unknown(),
+          })
+          .catch(() => {})
+      : session.activePromptKind === null
+        ? undefined
+        : session.turnSettled;
+  if (stopped) {
+    await Promise.race([
+      stopped,
+      delay(cancelTimeoutMs, undefined, { ref: false }),
+    ]);
   }
   settleInterruptedPrompt(session);
 
@@ -3145,6 +3326,7 @@ async function stopSession(
 function settleInterruptedPrompt(session: AcpThreadSession): void {
   switch (session.activePromptKind) {
     case "turn":
+    case "continuation":
       finishTurn(session, "cancelled");
       return;
     case "agent":
@@ -3591,12 +3773,89 @@ function dropQueuedTurnInputs(session: AcpThreadSession, reason: string): void {
   }
 }
 
+function releaseAntigravityWait(session: AcpThreadSession): void {
+  const work = session.antigravityWork;
+  if (!work) return;
+  clearTimeout(work.settleTimer);
+  work.settleTimer = undefined;
+  work.awaitingReply = false;
+  const complete = work.onPromptSettled;
+  work.onPromptSettled = undefined;
+  complete?.();
+}
+
+function openAntigravityContinuation(session: AcpThreadSession): void {
+  if (session.activePromptKind !== null) return;
+  setActivePromptKind(session, "continuation");
+  emitForSession(session, ACP_TURN_STARTED_METHOD, {
+    threadId: session.bbThreadId,
+  });
+}
+
+function scheduleAntigravitySettlement(session: AcpThreadSession): void {
+  const work = session.antigravityWork;
+  if (!work) return;
+  clearTimeout(work.settleTimer);
+  work.settleTimer = undefined;
+  if (
+    session.stopping ||
+    (work.onPromptSettled === undefined &&
+      session.activePromptKind !== "continuation") ||
+    hasRunningAntigravityCommands(work) ||
+    session.pendingPermissions.size > 0 ||
+    session.pendingToolCalls.size > 0
+  ) {
+    return;
+  }
+  work.settleTimer = setTimeout(
+    () => {
+      if (session.activePromptKind === "continuation") {
+        finishTurn(session, "end_turn");
+      } else {
+        releaseAntigravityWait(session);
+      }
+    },
+    work.awaitingReply
+      ? ANTIGRAVITY_MISSING_USAGE_TIMEOUT_MS
+      : ANTIGRAVITY_REPLY_SETTLE_MS,
+  );
+  work.settleTimer.unref();
+}
+
+async function waitForAntigravityWork(
+  session: AcpThreadSession,
+): Promise<void> {
+  const work = session.antigravityWork;
+  if (
+    !work ||
+    session.stopping ||
+    session.connection.exited ||
+    (!hasRunningAntigravityCommands(work) &&
+      session.pendingPermissions.size === 0 &&
+      session.pendingToolCalls.size === 0)
+  ) {
+    return;
+  }
+  sendThreadDeltas(session.bbThreadId, session.translator.closeTextStreams());
+  await new Promise<void>((complete) => {
+    work.onPromptSettled = complete;
+  });
+}
+
 function finishTurn(
   session: AcpThreadSession,
   stopReason: z.infer<typeof acpStopReasonSchema>,
 ): void {
-  if (session.activePromptKind !== "turn") {
+  if (
+    session.activePromptKind !== "turn" &&
+    session.activePromptKind !== "continuation"
+  ) {
     return;
+  }
+  releaseAntigravityWait(session);
+  if (stopReason !== "end_turn" && session.antigravityWork) {
+    session.antigravityWork.commands.clear();
+    cancelPendingPermissions(session);
   }
   session.turnStartedAtMs = undefined;
   for (const controller of session.pendingToolCalls) controller.abort();
@@ -3679,9 +3938,13 @@ function runTurn(
   firstInput: AcpPendingTurnInput,
   turnAlreadyOpen = false,
 ): void {
+  const shouldEmitTurnStarted =
+    !turnAlreadyOpen && session.activePromptKind === null;
   setActivePromptKind(session, "turn");
   session.awaitingLateCompactionReport = false;
-  if (!turnAlreadyOpen) {
+  let generation = ++session.promptGeneration;
+  releaseAntigravityWait(session);
+  if (shouldEmitTurnStarted) {
     emitForSession(session, ACP_TURN_STARTED_METHOD, {
       threadId: session.bbThreadId,
     });
@@ -3708,6 +3971,9 @@ function runTurn(
           pending.source,
         );
         session = reconciled instanceof Promise ? await reconciled : reconciled;
+        if (session !== previousSession) {
+          generation = ++session.promptGeneration;
+        }
         if (session.stopping) {
           dropTurnInput(pending, "ACP session is stopping");
           finishTurn(session, "cancelled");
@@ -3738,6 +4004,7 @@ function runTurn(
           }
           try {
             const result = await promptResult;
+            if (generation !== session.promptGeneration) return;
             stopReason = result.stopReason;
             emitPromptTokenUsage(session, result);
             const grokUsage = grokContextUsageFromPromptResult(result);
@@ -3746,6 +4013,7 @@ function runTurn(
             }
             break;
           } catch (error) {
+            if (generation !== session.promptGeneration) return;
             if (
               !isSessionBusyError(error) ||
               busyRetries >= SESSION_BUSY_MAX_RETRIES ||
@@ -3762,6 +4030,7 @@ function runTurn(
           }
         }
       } catch (error) {
+        if (generation !== session.promptGeneration) return;
         session.rebuildBeforeNextPrompt = session.cancelRequested
           ? "cancel-error"
           : null;
@@ -3785,11 +4054,24 @@ function runTurn(
             });
           }
         }
+        session.antigravityWork?.commands.clear();
         setActivePromptKind(session, null);
         return;
       }
       session.promptRequestPending = false;
       await settleSteersInFlight(session);
+
+      if (stopReason === "end_turn" && session.antigravityWork) {
+        await waitForAntigravityWork(session);
+      }
+      if (generation !== session.promptGeneration) return;
+      if (session.connection.exited || session.activePromptKind !== "turn") {
+        dropQueuedTurnInputs(
+          session,
+          "ACP agent exited before the steer was sent",
+        );
+        return;
+      }
 
       if (!session.stopping) {
         const next = session.queuedInputs.shift();
@@ -3816,7 +4098,7 @@ function runTurn(
             "The agent reported no error and sent nothing back. If this keeps happening, check that the agent runs and is signed in on the machine that hosts the thread.",
         });
       }
-      finishTurn(session, stopReason);
+      finishTurn(session, session.stopping ? "cancelled" : stopReason);
       return;
     }
   })();
@@ -4314,6 +4596,17 @@ function applyLiveSessionUpdate(
     }
     trackAgentCompaction(session, parsedCompaction.data);
   }
+  const work = session.antigravityWork;
+  if (work && session.activePromptKind !== "compaction") {
+    if (noteAntigravityWork(work, update)) {
+      openAntigravityContinuation(session);
+      work.awaitingReply = true;
+      scheduleAntigravitySettlement(session);
+    } else if (acpUsageUpdateSchema.safeParse(update).success) {
+      work.awaitingReply = false;
+      scheduleAntigravitySettlement(session);
+    }
+  }
   emitSessionUpdate(session, update, rawUpdate);
 }
 
@@ -4767,6 +5060,27 @@ async function handleRequest(
       const session = liveSessionForThread(params.threadId);
       if (session === undefined) {
         sendError(request.id, -32000, "No active ACP session");
+        return;
+      }
+      if (
+        session.nativePromptSteering &&
+        (session.activePromptKind === "turn" ||
+          session.activePromptKind === "continuation")
+      ) {
+        sendResult(request.id, { threadId: params.threadId });
+        runTurn(
+          session,
+          {
+            clientRequestId: params.clientRequestId,
+            accepted: false,
+            input: params.input,
+            requestId: null,
+            options: params.options,
+            source: "steer",
+            interrupt: params.interrupt ?? true,
+          },
+          true,
+        );
         return;
       }
       if (session.activePromptKind === "agent") {

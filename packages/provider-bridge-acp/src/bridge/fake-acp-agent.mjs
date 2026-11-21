@@ -708,6 +708,13 @@ async function handlePrompt(message) {
     });
     return;
   }
+  if (process.env.FAKE_ACP_AGY && activePromptId !== null) {
+    send({
+      jsonrpc: "2.0",
+      id: activePromptId,
+      result: { stopReason: "cancelled" },
+    });
+  }
   activePromptId = message.id;
   const text = promptText(message.params?.prompt);
   if (process.env.FAKE_ACP_PROMPT_LOG) {
@@ -797,6 +804,64 @@ async function handlePrompt(message) {
         notifyUpdate(compactionUpdate("cmp-idle", "completed"));
       }, UNPROMPTED_DELAY_MS * 4);
     }, UNPROMPTED_DELAY_MS);
+  } else if (text.includes("agy-background-command")) {
+    const daemon = text.includes("agy-background-command-daemon");
+    const toolCallId = "background-command";
+    notifyUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId,
+      title: "Run tests",
+      kind: "execute",
+      status: "in_progress",
+      rawInput: { CommandLine: "echo test", IsDaemon: daemon },
+    });
+    notifyUpdate(messageChunk("Waiting for the tests."));
+    if (!daemon && !text.includes("agy-background-command-until-stop")) {
+      setTimeout(async () => {
+        notifyUpdate({
+          sessionUpdate: "tool_call_update",
+          toolCallId,
+          status: "completed",
+          rawOutput: { output: "test passed" },
+        });
+        const result = await requestClient("session/request_permission", {
+          sessionId: activeSessionId,
+          toolCall: {
+            toolCallId: "follow-up",
+            title: "Confirm follow-up",
+            kind: "execute",
+          },
+          options: [
+            { optionId: "yes", name: "Allow", kind: "allow_once" },
+            { optionId: "no", name: "Deny", kind: "reject_once" },
+          ],
+        });
+        notifyUpdate(messageChunk(` Follow-up: ${result.outcome.optionId}.`));
+        notifyUpdate({
+          sessionUpdate: "usage_update",
+          used: 100,
+          size: 1_048_576,
+        });
+      }, 100);
+    }
+  } else if (text.includes("agy-detached-question")) {
+    notifyUpdate(messageChunk("I will ask when the timer expires."));
+    setTimeout(async () => {
+      const result = await requestClient("session/request_permission", {
+        sessionId: activeSessionId,
+        toolCall: { toolCallId: "interaction_color", title: "Which colour?" },
+        options: [
+          { optionId: "blue", name: "Blue", kind: "allow_once" },
+          { optionId: "red", name: "Red", kind: "allow_once" },
+        ],
+      });
+      notifyUpdate(messageChunk(`User chose ${result.outcome.optionId}.`));
+      notifyUpdate({
+        sessionUpdate: "usage_update",
+        used: 100,
+        size: 1_048_576,
+      });
+    }, 100);
   } else if (text.includes("request-external-directory-permission")) {
     // opencode's external_directory permission: the running edit tool asks
     // with the generic kind "other", a bare directory title, and
@@ -1319,6 +1384,14 @@ async function handleMessage(message) {
         id: message.id,
         result: {
           protocolVersion: 1,
+          ...(process.env.FAKE_ACP_AGY
+            ? {
+                agentInfo: {
+                  name: "Antigravity ACP Server",
+                  version: process.env.FAKE_ACP_AGY,
+                },
+              }
+            : {}),
           agentCapabilities: {
             loadSession,
             promptCapabilities: { image: false },
@@ -1329,12 +1402,17 @@ async function handleMessage(message) {
             closeSession ||
             deleteSession ||
             additionalDirectories ||
-            systemPromptCapability
+            systemPromptCapability ||
+            process.env.FAKE_ACP_AGY
               ? {
                   sessionCapabilities: {
                     ...(forkSession ? { fork: {} } : {}),
-                    ...(resumeSession ? { resume: {} } : {}),
-                    ...(closeSession ? { close: {} } : {}),
+                    ...(resumeSession || process.env.FAKE_ACP_AGY
+                      ? { resume: {} }
+                      : {}),
+                    ...(closeSession || process.env.FAKE_ACP_AGY
+                      ? { close: {} }
+                      : {}),
                     ...(deleteSession ? { delete: {} } : {}),
                     ...(additionalDirectories
                       ? { additionalDirectories: {} }
@@ -1342,6 +1420,9 @@ async function handleMessage(message) {
                     ...(systemPromptCapability ? { systemPrompt: {} } : {}),
                   },
                 }
+              : {}),
+            ...(process.env.FAKE_ACP_AGY
+              ? { _meta: { antigravity: { systemPrompt: { append: true } } } }
               : {}),
           },
           ...(advertisesSessionSteering
@@ -1772,6 +1853,9 @@ async function handleMessage(message) {
       });
       return;
     }
+    case "session/close":
+      send({ jsonrpc: "2.0", id: message.id, result: null });
+      return;
     case "session/cancel":
       if (ignoreCancel) {
         // An agent that never settles a cancelled prompt.

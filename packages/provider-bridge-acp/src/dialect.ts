@@ -1,5 +1,6 @@
 import type { AvailableModel } from "@bb/domain";
 import type { DeltaItemShape } from "@bb/provider-bridge-protocol";
+import { isRecord } from "@bb/provider-bridge-protocol/bridge-kit";
 import { basename } from "node:path";
 import {
   presentationTitle,
@@ -792,6 +793,17 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
     antigravitySystemPromptAppendSchema.safeParse(capabilities.meta).success
       ? { _meta: { antigravity: { systemPrompt: { append: instructions } } } }
       : undefined,
+  normalizeCommandEvent(event) {
+    if (!isRecord(event.rawOutput)) return event;
+    const stdout =
+      event.rawOutput["combinedOutput"] ?? event.rawOutput["combined_output"];
+    if (
+      typeof stdout !== "string" ||
+      typeof event.rawOutput["stdout"] === "string"
+    )
+      return event;
+    return { ...event, rawOutput: { ...event.rawOutput, stdout } };
+  },
 };
 
 const BUILT_IN_DIALECTS: readonly AcpDialect[] = [

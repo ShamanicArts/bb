@@ -3614,11 +3614,177 @@ describe("acp bridge", () => {
     await waitForResponse(turnId);
     await waitForTurnCompleted();
 
-    expect(agentMessageTexts().at(-1)).toBe(
-      "echo:<system_instructions>\nBe terse.\n</system_instructions>\nhi",
-    );
+    const message = agentMessageTexts().at(-1);
+    expect(message).toContain("echo:<system_instructions>\nBe terse.");
+    expect(message).toContain("Antigravity wakes you when it exits.");
+    expect(message).toMatch(/<\/system_instructions>\nhi$/u);
   });
 
+  it("keeps Antigravity's finite background command and its follow-up approval in the original turn", async () => {
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      permissionMode: "accept-edits",
+      envVars: { FAKE_ACP_AGY: "1.5.13" },
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "agy-background-command", mentions: [] }],
+        options: executionOptions({ permissionMode: "accept-edits" }),
+      }),
+    );
+
+    const approval = await waitFor(
+      () => notifications("interaction/request")[0],
+      "approval after the command exits",
+    );
+    expect(threadEventsOfType("turn/completed")).toHaveLength(0);
+    expect(approval.params).toMatchObject({ payload: { kind: "approval" } });
+    handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: approval.id,
+        result: { decision: "deny" },
+      }),
+    );
+
+    await waitForTurnCompleted();
+    expect(threadEventsOfType("turn/started")).toHaveLength(1);
+    expect(agentMessageTexts().join(" ")).toContain("Follow-up: no.");
+  });
+
+  it("shows Antigravity's detached questions in Full access and sends the user's answer", async () => {
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      permissionMode: "full",
+      envVars: { FAKE_ACP_AGY: "1.5.13" },
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "agy-detached-question", mentions: [] }],
+      }),
+    );
+    await waitForTurnCompleted();
+
+    const question = await waitFor(
+      () => notifications("interaction/request")[0],
+      "question after Antigravity wakes",
+    );
+    expect(threadEventsOfType("turn/completed")).toHaveLength(1);
+    expect(question.params).toMatchObject({
+      payload: {
+        kind: "user_question",
+        questions: [{ prompt: "Which colour?", allowFreeText: false }],
+      },
+    });
+    handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: question.id,
+        result: {
+          kind: "user_answer",
+          answers: { interaction_color: { selected: ["red"] } },
+        },
+      }),
+    );
+
+    await waitFor(
+      () => threadEventsOfType("turn/completed")[1],
+      "finished continuation",
+    );
+    expect(agentMessageTexts()).toContain("User chose red.");
+  });
+
+  it("lets an Antigravity daemon outlive its prompt so the next turn can run", async () => {
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      envVars: { FAKE_ACP_AGY: "1.5.13" },
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [
+          { type: "text", text: "agy-background-command-daemon", mentions: [] },
+        ],
+      }),
+    );
+    await waitForTurnCompleted();
+
+    const followUp = await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [
+          { type: "text", text: "Continue beside the daemon", mentions: [] },
+        ],
+      }),
+    );
+    expect(followUp.error).toBeUndefined();
+    await waitFor(
+      () => threadEventsOfType("turn/completed")[1],
+      "completed follow-up beside the daemon",
+    );
+    expect(agentMessageTexts()).toContain("echo:Continue beside the daemon");
+  });
+
+  it("stops an Antigravity turn still held open for a background command", async () => {
+    const requestLog = join(workspaceDir, "agy-requests.ndjson");
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      envVars: { FAKE_ACP_AGY: "1.5.13", FAKE_ACP_REQUEST_LOG: requestLog },
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [
+          {
+            type: "text",
+            text: "agy-background-command-until-stop",
+            mentions: [],
+          },
+        ],
+      }),
+    );
+    await waitFor(
+      () =>
+        agentMessageTexts().find((text) =>
+          text.includes("Waiting for the tests"),
+        ),
+      "background command response",
+    );
+
+    await stopThread(providerThreadId);
+    expect(
+      loggedAcpRequests(requestLog).map((request) => request.method),
+    ).toEqual(expect.arrayContaining(["session/cancel", "session/close"]));
+    expect(await waitForTurnCompleted()).toMatchObject({
+      status: "interrupted",
+    });
+  });
+
+  it("steers Antigravity without cancelling the native session", async () => {
+    const requestLog = join(workspaceDir, "agy-steer.ndjson");
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      envVars: { FAKE_ACP_AGY: "1.5.13", FAKE_ACP_REQUEST_LOG: requestLog },
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "hang", mentions: [] }],
+      }),
+    );
+    const steer = await waitForResponse(
+      sendTurnRequest("turn/steer", providerThreadId, {
+        expectedTurnId: "turn-1",
+        clientRequestId: "creq_abcdefghjm",
+        input: [
+          { type: "text", text: "continue after steering", mentions: [] },
+        ],
+      }),
+    );
+    expect(steer.error).toBeUndefined();
+    await waitForTurnCompleted();
+    expect(agentMessageTexts()).toContain("echo:continue after steering");
+    expect(threadEventsOfType("turn/started")).toHaveLength(1);
+    expect(
+      loggedAcpRequests(requestLog).map((request) => request.method),
+    ).not.toContain("session/cancel");
+  });
   it("auto-allows permission requests in full mode", async () => {
     const { providerThreadId } = await startThread({ permissionMode: "full" });
     const turnId = sendTurnRequest("turn/start", providerThreadId, {
