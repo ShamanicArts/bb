@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { buildDesktopContextMenuTemplate } from "./desktop-context-menu.js";
 import { captureDesktopBrowserPage } from "./desktop-browser-capture.js";
+import { nextZoomFactor, resolveDesktopZoomShortcut } from "./desktop-zoom.js";
 import { setDesktopBrowserServerActive } from "./desktop-browser-throttling.js";
 import {
   BaseWindow,
@@ -1057,7 +1058,19 @@ export function createDesktopBrowserViewManager(
         },
         hostWindow.webContents.id,
       );
-      if (command === null) return;
+      if (command === null) {
+        const zoomCommand = resolveDesktopZoomShortcut(
+          input,
+          process.platform === "darwin",
+        );
+        if (zoomCommand !== null) {
+          event.preventDefault();
+          webContents.setZoomFactor(
+            nextZoomFactor(webContents.getZoomFactor(), zoomCommand),
+          );
+        }
+        return;
+      }
       event.preventDefault();
       if (
         command === "browser.focusLocation" ||
@@ -1074,6 +1087,13 @@ export function createDesktopBrowserViewManager(
         command,
         hostWebContentsId: hostWindow.webContents.id,
       });
+    });
+
+    webContents.on("zoom-changed", (_event, direction) => {
+      if (entry.registry !== entries) return;
+      webContents.setZoomFactor(
+        nextZoomFactor(webContents.getZoomFactor(), direction),
+      );
     });
 
     guardMainFrameNavigation(webContents, isAllowedBrowserUrl);

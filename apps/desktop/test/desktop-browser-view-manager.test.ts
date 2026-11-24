@@ -180,6 +180,10 @@ interface FakeWebContentsEventMap {
   destroyed: FakeVoidWebContentsListener;
   focus: FakeVoidWebContentsListener;
   "before-input-event": FakeBeforeInputListener;
+  "zoom-changed": (
+    event: FakeWebContentsEvent,
+    direction: "in" | "out",
+  ) => void;
   "will-frame-navigate": FakeWillFrameNavigateListener;
   "will-redirect": FakeWillRedirectListener;
   "did-start-loading": FakeVoidWebContentsListener;
@@ -460,6 +464,13 @@ const electronMock = vi.hoisted(() => {
     public readonly findInPageCalls: FakeFindInPageCall[] = [];
     public readonly stopFindInPageCalls: string[] = [];
     public reloadCalls = 0;
+    private zoomFactor = 1;
+    getZoomFactor(): number {
+      return this.zoomFactor;
+    }
+    setZoomFactor(value: number): void {
+      this.zoomFactor = value;
+    }
     public readonly pendingCaptureResolvers: Array<
       (image: FakeNativeImage) => void
     > = [];
@@ -467,6 +478,7 @@ const electronMock = vi.hoisted(() => {
       destroyed: [],
       focus: [],
       "before-input-event": [],
+      "zoom-changed": [],
       "will-frame-navigate": [],
       "will-redirect": [],
       "did-start-loading": [],
@@ -729,6 +741,12 @@ const electronMock = vi.hoisted(() => {
         listener(event, resolvedInput);
       }
       return event.defaultPrevented;
+    }
+
+    emitZoomChanged(direction: "in" | "out"): void {
+      for (const listener of this.listeners["zoom-changed"]) {
+        listener(fakeWebContentsEvent, direction);
+      }
     }
 
     emitDidNavigate(url: string): void {
@@ -3557,6 +3575,92 @@ describe("DesktopBrowserViewManager", () => {
       expect(snapshots).toEqual([0]);
     },
   );
+
+  it("zooms the receiving browser tab before page or menu shortcut handling", () => {
+    const dispatchAppCommand = vi.fn();
+    const focusHostWebContents = vi.fn();
+    const manager = createDesktopBrowserViewManager({
+      dispatchAppCommand,
+      focusHostWebContents,
+    });
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 50,
+    });
+    for (const tabId of ["browser:a", "browser:b"]) {
+      attachBrowserTab({
+        manager,
+        hostWindow,
+        tabId,
+        url: "https://example.com",
+      });
+    }
+    const first = requireFakeView(0).webContents;
+    const second = requireFakeView(1).webContents;
+    expect(second.emitBeforeInput({ key: "=", control: true })).toBe(true);
+    expect(second.getZoomFactor()).toBe(1.1);
+    expect(first.getZoomFactor()).toBe(1);
+    expect(
+      second.emitBeforeInput({ key: "+", control: true, shift: true }),
+    ).toBe(true);
+    expect(second.getZoomFactor()).toBe(1.2);
+    expect(second.emitBeforeInput({ key: "-", control: true })).toBe(true);
+    expect(second.getZoomFactor()).toBe(1.1);
+    expect(second.emitBeforeInput({ key: "0", control: true })).toBe(true);
+    expect(second.getZoomFactor()).toBe(1);
+    expect(
+      second.emitBeforeInput({ key: "=", control: true, type: "keyUp" }),
+    ).toBe(false);
+    expect(
+      second.emitBeforeInput({ key: "=", control: true, isComposing: true }),
+    ).toBe(false);
+    expect(second.emitBeforeInput({ key: "=", control: true, alt: true })).toBe(
+      false,
+    );
+    expect(second.emitBeforeInput({ key: "=" })).toBe(false);
+    expect(second.getZoomFactor()).toBe(1);
+    expect(dispatchAppCommand).not.toHaveBeenCalled();
+    expect(focusHostWebContents).not.toHaveBeenCalled();
+  });
+
+  it("applies wheel zoom requests to their originating tab and clamps them", () => {
+    const { view } = createRendererRecoveryFixture(91);
+    view.webContents.emitZoomChanged("in");
+    expect(view.webContents.getZoomFactor()).toBe(1.1);
+    view.webContents.emitZoomChanged("out");
+    expect(view.webContents.getZoomFactor()).toBe(1);
+    view.webContents.setZoomFactor(0.5);
+    view.webContents.emitZoomChanged("out");
+    expect(view.webContents.getZoomFactor()).toBe(0.5);
+    view.webContents.setZoomFactor(3);
+    view.webContents.emitZoomChanged("in");
+    expect(view.webContents.getZoomFactor()).toBe(3);
+  });
+
+  it("keeps a rebound browser command ahead of the default zoom shortcut", () => {
+    const dispatchAppCommand = vi.fn();
+    const manager = createDesktopBrowserViewManager({
+      dispatchAppCommand,
+      resolveAppCommand: () => "browser.reload",
+    });
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 50,
+    });
+    attachBrowserTab({
+      manager,
+      hostWindow,
+      tabId: "browser:a",
+      url: "https://example.com",
+    });
+    const webContents = requireFakeView(0).webContents;
+    expect(webContents.emitBeforeInput({ key: "=", control: true })).toBe(true);
+    expect(webContents.getZoomFactor()).toBe(1);
+    expect(dispatchAppCommand).toHaveBeenCalledWith({
+      command: "browser.reload",
+      hostWebContentsId: 50,
+    });
+  });
 
   it("forwards resolved browser shortcuts and suppresses the untrusted page", () => {
     const dispatchAppCommand = vi.fn();
