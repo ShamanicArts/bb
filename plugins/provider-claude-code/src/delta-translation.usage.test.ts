@@ -125,7 +125,7 @@ describe("claude usage and fixture translation (delta path)", () => {
       threadId,
       "claude-opus-4-7[1m]",
     );
-    harness.translate(
+    const assistantEvents = harness.translate(
       {
         type: "assistant",
         message: {
@@ -188,7 +188,10 @@ describe("claude usage and fixture translation (delta path)", () => {
       { threadId },
     );
 
-    expect(resultEvents).toContainEqual(
+    expect(resultEvents).not.toContainEqual(
+      expect.objectContaining({ type: "thread/contextWindowUsage/updated" }),
+    );
+    expect([...assistantEvents, ...resultEvents]).toContainEqual(
       expect.objectContaining({
         type: "thread/contextWindowUsage/updated",
         contextWindowUsage: {
@@ -452,9 +455,12 @@ describe("claude usage and fixture translation (delta path)", () => {
       "bb-thread-1",
       "claude-opus-4-7[1m]",
     );
-    harness.translate(loadFixture("assistant-text.json"), {
-      threadId: "bb-thread-1",
-    });
+    const assistantEvents = harness.translate(
+      loadFixture("assistant-text.json"),
+      {
+        threadId: "bb-thread-1",
+      },
+    );
 
     const events = harness.translate(
       {
@@ -480,7 +486,10 @@ describe("claude usage and fixture translation (delta path)", () => {
       },
     );
 
-    expect(events).toContainEqual(
+    expect(events).not.toContainEqual(
+      expect.objectContaining({ type: "thread/contextWindowUsage/updated" }),
+    );
+    expect([...assistantEvents, ...events]).toContainEqual(
       expect.objectContaining({
         type: "thread/contextWindowUsage/updated",
         contextWindowUsage: {
@@ -495,9 +504,12 @@ describe("claude usage and fixture translation (delta path)", () => {
   it("keeps Claude context-window capacity unknown when no model hint exists", () => {
     const harness = createClaudeDeltaHarness();
 
-    harness.translate(loadFixture("assistant-text.json"), {
-      threadId: "bb-thread-unknown",
-    });
+    const assistantEvents = harness.translate(
+      loadFixture("assistant-text.json"),
+      {
+        threadId: "bb-thread-unknown",
+      },
+    );
 
     const events = harness.translate(
       {
@@ -523,7 +535,10 @@ describe("claude usage and fixture translation (delta path)", () => {
       },
     );
 
-    expect(events).toContainEqual(
+    expect(events).not.toContainEqual(
+      expect.objectContaining({ type: "thread/contextWindowUsage/updated" }),
+    );
+    expect([...assistantEvents, ...events]).toContainEqual(
       expect.objectContaining({
         type: "thread/contextWindowUsage/updated",
         contextWindowUsage: {
@@ -545,9 +560,12 @@ describe("claude usage and fixture translation (delta path)", () => {
       threadId: "bb-thread-1",
     });
 
-    harness.translate(loadFixture("assistant-text.json"), {
-      threadId: "bb-thread-1",
-    });
+    const assistantEvents = harness.translate(
+      loadFixture("assistant-text.json"),
+      {
+        threadId: "bb-thread-1",
+      },
+    );
 
     const events = harness.translate(
       {
@@ -573,7 +591,10 @@ describe("claude usage and fixture translation (delta path)", () => {
       },
     );
 
-    expect(events).toContainEqual(
+    expect(events).not.toContainEqual(
+      expect.objectContaining({ type: "thread/contextWindowUsage/updated" }),
+    );
+    expect([...assistantEvents, ...events]).toContainEqual(
       expect.objectContaining({
         type: "thread/contextWindowUsage/updated",
         contextWindowUsage: {

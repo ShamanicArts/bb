@@ -128,6 +128,7 @@ interface ThreadAssemblyState {
   threadId: string;
   currentTurnId: string | undefined;
   lastTurnId: string | undefined;
+  lastContextWindowKey: string | null;
   pendingAccepted: ClientTurnRequestId[];
   openItemsByKey: Map<string, OpenItemState>;
   commandSnapshotsByKey: Map<string, string>;
@@ -253,6 +254,7 @@ export function createDeltaAssembler(
       threadId,
       currentTurnId: undefined,
       lastTurnId: undefined,
+      lastContextWindowKey: null,
       pendingAccepted: [],
       openItemsByKey: new Map(),
       commandSnapshotsByKey: new Map(),
@@ -1911,24 +1913,30 @@ export function createDeltaAssembler(
             : delta.attach === "open"
               ? state.currentTurnId
               : currentOrLastTurnId(state);
+        const scope = turnId === undefined ? threadScope() : turnScope(turnId);
+        const contextWindowUsage = {
+          usedTokens: delta.snapshot?.usedTokens ?? delta.used,
+          modelContextWindow:
+            delta.snapshot?.contextWindowTokens ?? delta.size ?? null,
+          estimated: delta.snapshot?.estimated ?? delta.estimated,
+          ...(delta.snapshot ? { snapshot: delta.snapshot } : {}),
+          ...(delta.cost ? { cost: delta.cost } : {}),
+        };
+        const key = JSON.stringify([scope, contextWindowUsage]);
+        if (state.lastContextWindowKey === key) return;
+        state.lastContextWindowKey = key;
         events.push({
           type: "thread/contextWindowUsage/updated",
           threadId: UNSTAMPED_THREAD_ID,
           providerThreadId: "",
-          scope: turnId === undefined ? threadScope() : turnScope(turnId),
-          contextWindowUsage: {
-            usedTokens: delta.snapshot?.usedTokens ?? delta.used,
-            modelContextWindow:
-              delta.snapshot?.contextWindowTokens ?? delta.size ?? null,
-            estimated: delta.snapshot?.estimated ?? delta.estimated,
-            ...(delta.snapshot ? { snapshot: delta.snapshot } : {}),
-            ...(delta.cost ? { cost: delta.cost } : {}),
-          },
+          scope,
+          contextWindowUsage,
         });
         return;
       }
 
       case "context.compacted": {
+        state.lastContextWindowKey = null;
         const turnId =
           delta.providerTurnId !== undefined
             ? resolveVouchedTurnId(state, delta.providerTurnId)

@@ -720,6 +720,56 @@ describe("delta assembler", () => {
     ]);
   });
 
+  it("drops unchanged context snapshots in a turn and preserves the first snapshot of the next turn", () => {
+    const assembler = createAssembler();
+    const context: ThreadDelta = {
+      kind: "contextWindow",
+      used: 54_321,
+      size: 123_456,
+      estimated: true,
+      attach: "currentOrLast",
+    };
+    assemble(assembler, { kind: "turn.open" });
+    expect(assemble(assembler, context)).toHaveLength(1);
+    expect(assemble(assembler, context, context)).toEqual([]);
+    expect(assemble(assembler, { ...context, used: 54_322 })).toHaveLength(1);
+    expect(assemble(assembler, context)).toHaveLength(1);
+    assemble(assembler, { kind: "turn.boundary", status: "completed" });
+    expect(assemble(assembler, context)).toEqual([]);
+    assemble(assembler, { kind: "turn.open" });
+    expect(assemble(assembler, context)).toHaveLength(1);
+  });
+
+  it("publishes the first context snapshot after compaction even when its value repeats", () => {
+    const assembler = createAssembler();
+    const context: ThreadDelta = {
+      kind: "contextWindow",
+      used: 100,
+      size: 200,
+      estimated: true,
+      attach: "open",
+    };
+    assemble(assembler, { kind: "turn.open" }, context);
+    assemble(assembler, { kind: "context.compacted" });
+    expect(assemble(assembler, context)).toHaveLength(1);
+  });
+
+  it("does not discard a context snapshot when its accuracy changes", () => {
+    const assembler = createAssembler();
+    assemble(assembler, { kind: "turn.open" });
+    const context: ThreadDelta = {
+      kind: "contextWindow",
+      used: 100,
+      size: 200,
+      estimated: true,
+      attach: "open",
+    };
+    assemble(assembler, context);
+    expect(assemble(assembler, { ...context, estimated: false })).toHaveLength(
+      1,
+    );
+  });
+
   it("attaches currentOrLast context-window updates to the turn that just closed", () => {
     const assembler = createAssembler();
     assemble(assembler, { kind: "turn.open" });
