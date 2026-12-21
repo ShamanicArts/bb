@@ -12,6 +12,128 @@ import { resetChatGptCloudflareCookiesForTests } from "./chatgpt-fetch.js";
 
 type FetchMock = ReturnType<typeof vi.fn<typeof fetch>>;
 
+async function transcribeTestAudio(
+  signal = new AbortController().signal,
+  timeoutMs = 10000,
+) {
+  const homeDir = await makeTempHome();
+  await writeCodexApiKeyAuth({ homeDir, apiKey: "test-api-key" });
+  return transcribeCodexVoice(
+    {
+      model: "gpt-transcribe",
+      audioBase64: Buffer.from("audio").toString("base64"),
+      mimeType: "audio/webm",
+      filename: "prompt.webm",
+      hint: null,
+      timeoutMs,
+    },
+    signal,
+  );
+}
+
+describe("transcription recovery", () => {
+  it("retries a dropped connection with the same audio", async () => {
+    const fetchMock = setupFetchMock();
+    fetchMock
+      .mockRejectedValueOnce(
+        new TypeError("fetch failed", {
+          cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }),
+        }),
+      )
+      .mockResolvedValueOnce(Response.json({ text: "Recovered speech" }));
+    await expect(transcribeTestAudio()).resolves.toBe("Recovered speech");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchMock.mock.calls) {
+      expect(init?.body).toBeInstanceOf(FormData);
+      if (!(init?.body instanceof FormData))
+        throw new Error("Missing recording");
+      const file = init.body.get("file");
+      if (!(file instanceof Blob)) throw new Error("Missing audio file");
+      expect(await file.text()).toBe("audio");
+    }
+  });
+
+  it("retries a connection lost while reading the transcript", async () => {
+    const fetchMock = setupFetchMock();
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.error(
+          new TypeError("terminated", {
+            cause: Object.assign(new Error("socket closed"), {
+              code: "UND_ERR_SOCKET",
+            }),
+          }),
+        );
+      },
+    });
+    fetchMock
+      .mockResolvedValueOnce(new Response(body))
+      .mockResolvedValueOnce(Response.json({ text: "Recovered speech" }));
+    await expect(transcribeTestAudio()).resolves.toBe("Recovered speech");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries an ASR service failure once", async () => {
+    const fetchMock = setupFetchMock();
+    fetchMock
+      .mockResolvedValueOnce(new Response("Error in ASR API", { status: 500 }))
+      .mockResolvedValueOnce(Response.json({ text: "Recovered speech" }));
+    await expect(transcribeTestAudio()).resolves.toBe("Recovered speech");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry rejected credentials", async () => {
+    const fetchMock = setupFetchMock();
+    fetchMock.mockResolvedValueOnce(
+      new Response("Invalid credentials", { status: 401 }),
+    );
+    await expect(transcribeTestAudio()).rejects.toThrow("HTTP 401");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops after the second dropped connection", async () => {
+    const fetchMock = setupFetchMock();
+    fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+    await expect(transcribeTestAudio()).rejects.toThrow("fetch failed");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not retry an invalid TLS certificate", async () => {
+    const fetchMock = setupFetchMock();
+    fetchMock.mockRejectedValue(
+      new TypeError("fetch failed", {
+        cause: Object.assign(new Error("expired certificate"), {
+          code: "CERT_HAS_EXPIRED",
+        }),
+      }),
+    );
+    await expect(transcribeTestAudio()).rejects.toThrow("fetch failed");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start a retry when the original deadline cannot cover its delay", async () => {
+    const fetchMock = setupFetchMock();
+    fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+    await expect(
+      transcribeTestAudio(new AbortController().signal, 200),
+    ).rejects.toThrow("fetch failed");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels a pending retry when the recording request is cancelled", async () => {
+    const controller = new AbortController();
+    const fetchMock = setupFetchMock();
+    fetchMock.mockImplementationOnce(async () => {
+      setTimeout(() => controller.abort(), 0);
+      throw new TypeError("fetch failed");
+    });
+    await expect(transcribeTestAudio(controller.signal)).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+});
+
 const tempDirs: string[] = [];
 
 interface WriteCodexAuthArgs {
@@ -882,18 +1004,19 @@ describe("Codex ChatGPT client", () => {
       refreshToken: "refresh-token",
     });
     const fetchMock = setupFetchMock();
-    fetchMock.mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          detail: {
-            detail:
-              "Transcription is temporarily unavailable. Please try again later.",
+    fetchMock.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            detail: {
+              detail:
+                "Transcription is temporarily unavailable. Please try again later.",
+            },
+          }),
+          {
+            status: 429,
           },
-        }),
-        {
-          status: 429,
-        },
-      ),
+        ),
     );
 
     await expect(
@@ -913,6 +1036,7 @@ describe("Codex ChatGPT client", () => {
       message:
         "Codex transcription request failed with HTTP 429: Transcription is temporarily unavailable. Please try again later.",
     });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("rejects oversized Codex transcription responses", async () => {

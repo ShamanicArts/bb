@@ -1,4 +1,5 @@
 import type { JsonValue } from "@get-bb/plugin-sdk";
+import { setTimeout as delay } from "node:timers/promises";
 import type { JsonObject } from "@get-bb/plugin-sdk/provider-bridge";
 import { fetchChatGpt, isCloudflareChallenge } from "./chatgpt-fetch.js";
 import type {
@@ -14,7 +15,7 @@ import {
   type CodexChatGptAuthCredentials,
   type CodexOpenAiApiKeyCredentials,
 } from "./codex-auth.js";
-import { AiServiceFailure } from "./failure.js";
+import { AiServiceFailure, transportFailureCode } from "./failure.js";
 import { experimental_sliceUtf16Head as sliceUtf16Head } from "@get-bb/plugin-sdk/host";
 
 type InferenceCompleteCommand = CodexAiCompleteInput;
@@ -28,6 +29,20 @@ const CODEX_ERROR_TEXT_MAX_BYTES = 4 * 1024;
 const CODEX_SSE_RESPONSE_MAX_BYTES = 2 * 1024 * 1024;
 const CODEX_SSE_EVENT_MAX_CHARS = 1024 * 1024;
 const CODEX_TRANSCRIPTION_RESPONSE_MAX_BYTES = 1024 * 1024;
+const TRANSIENT_TRANSPORT_CODES = new Set([
+  "ECONNRESET",
+  "ECONNREFUSED",
+  "EPIPE",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "ENETUNREACH",
+  "EHOSTUNREACH",
+  "UND_ERR_SOCKET",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+]);
 
 type ReadOverflowBehavior = "throw" | "truncate";
 type CodexRequestOperation = "inference" | "transcription";
@@ -888,21 +903,49 @@ export async function transcribeCodexVoice(
 ): Promise<string> {
   const deadline = createCodexRequestDeadline(command.timeoutMs, signal);
   const auth = await readCodexAuthCredentials(process.env);
-  const response = await fetchTranscription({ auth, command, deadline });
+  for (let attempt = 0; ; attempt += 1) {
+    let response: Response | null = null;
+    try {
+      response = await fetchTranscription({ auth, command, deadline });
 
-  if (!response.ok) {
-    throw await createCodexHttpError({
-      deadline,
-      operation: "transcription",
-      response,
-    });
+      if (!response.ok) {
+        throw await createCodexHttpError({
+          deadline,
+          operation: "transcription",
+          response,
+        });
+      }
+      const responseText = await readLimitedResponseText(response, {
+        deadline,
+        maxBytes: CODEX_TRANSCRIPTION_RESPONSE_MAX_BYTES,
+        overflowBehavior: "throw",
+      });
+      return parseTranscriptionText(parseTranscriptionResponse(responseText));
+    } catch (error) {
+      const transportCode = transportFailureCode(error);
+      const transientTransport =
+        transportCode === null
+          ? error instanceof TypeError && error.message === "fetch failed"
+          : TRANSIENT_TRANSPORT_CODES.has(transportCode);
+      const transientResponse =
+        response !== null &&
+        (response.status === 429 || response.status >= 500);
+      const transient =
+        transientResponse ||
+        ((response === null || response.ok) && transientTransport);
+      if (
+        attempt > 0 ||
+        !transient ||
+        signal.aborted ||
+        deadline.expiresAt - performance.now() <= 250
+      ) {
+        throw error;
+      }
+      console.warn("codex voice transcription retry", {
+        httpStatus: response?.status ?? null,
+        transportCode,
+      });
+      await delay(250, undefined, { signal });
+    }
   }
-
-  const responseText = await readLimitedResponseText(response, {
-    deadline,
-    maxBytes: CODEX_TRANSCRIPTION_RESPONSE_MAX_BYTES,
-    overflowBehavior: "throw",
-  });
-
-  return parseTranscriptionText(parseTranscriptionResponse(responseText));
 }

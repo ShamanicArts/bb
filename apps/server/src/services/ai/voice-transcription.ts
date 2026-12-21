@@ -36,6 +36,10 @@ export async function transcribeVoiceInput(
   const outcome = await runAiTask(deps, {
     task: "voice",
     label: "Voice transcription",
+    logContext: {
+      audioBytes: args.file.size,
+      audioMimeType: args.file.type,
+    },
     signal: args.signal,
     call: (service, signal) => {
       if (service.transcribe === null) {
@@ -43,10 +47,36 @@ export async function transcribeVoiceInput(
       }
       return service.transcribe(args.file, { signal, hint });
     },
-    accept: (raw) => (typeof raw === "string" ? raw.trim() : null),
+    accept: (raw) => {
+      const text = typeof raw === "string" ? raw.trim() : "";
+      return text.length > 0 ? text : null;
+    },
   });
+  const fields = {
+    audioBytes: args.file.size,
+    audioMimeType: args.file.type,
+    durationMs: outcome.durationMs,
+  };
   if (outcome.ok) {
+    deps.logger.info(
+      {
+        ...fields,
+        serviceId: outcome.service.id,
+        transcriptChars: outcome.value.length,
+      },
+      "Voice transcription completed",
+    );
     return outcome.value;
+  }
+  const failureFields = {
+    ...fields,
+    reason: outcome.reason,
+    errorMessage: outcome.message,
+  };
+  if (outcome.reason === "cancelled" || outcome.reason === "off") {
+    deps.logger.info(failureFields, "Voice transcription request ended");
+  } else {
+    deps.logger.warn(failureFields, "Voice transcription request failed");
   }
   switch (outcome.reason) {
     case "off":

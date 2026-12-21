@@ -20,6 +20,7 @@ function registerCodexVoice(
 ) {
   return registerFakeAiService(harness.deps.aiServices, {
     id: "codex",
+    displayName: "Codex",
     pluginId: "provider-codex",
     builtin: true,
     transcribe,
@@ -67,6 +68,51 @@ describe("voice transcription", () => {
       expect(codex.transcribeCalls).toHaveLength(1);
       expect(codex.transcribeCalls[0]?.audio.name).toBe("prompt.webm");
       expect(codex.transcribeCalls[0]?.options.hint).toBe("bb, Codex");
+    });
+  });
+
+  it("reports an empty transcript as a logged failure with recording metadata", async () => {
+    await withTestHarness({}, async (harness) => {
+      registerCodexVoice(harness, async () => " \n ");
+      const warning = vi.spyOn(harness.deps.logger, "warn");
+      const response = await postVoice(harness, voiceFile());
+      expect(response.status).toBe(502);
+      await expect(response.json()).resolves.toMatchObject({
+        code: "provider_rpc_error",
+        message: "Codex returned an empty reply",
+      });
+      expect(warning).toHaveBeenCalledWith(
+        expect.objectContaining({ audioBytes: 5, audioMimeType: "audio/webm" }),
+        "Voice transcription returned an empty reply",
+      );
+    });
+  });
+
+  it("logs service-unavailable failures before a transcription call can start", async () => {
+    await withTestHarness({}, async (harness) => {
+      const codex = registerFakeAiService(harness.deps.aiServices, {
+        id: "codex",
+        displayName: "Codex",
+        pluginId: "provider-codex",
+        builtin: true,
+        status: async () => ({
+          ready: false,
+          message: "Host status request timed out",
+        }),
+      });
+      const warning = vi.spyOn(harness.deps.logger, "warn");
+      const response = await postVoice(harness, voiceFile());
+      expect(response.status).toBe(501);
+      expect(codex.transcribeCalls).toHaveLength(0);
+      expect(warning).toHaveBeenCalledWith(
+        expect.objectContaining({
+          reason: "unavailable",
+          errorMessage: "Codex: Host status request timed out",
+          audioBytes: 5,
+          audioMimeType: "audio/webm",
+        }),
+        "Voice transcription request failed",
+      );
     });
   });
 
